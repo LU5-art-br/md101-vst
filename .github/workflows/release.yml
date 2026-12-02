@@ -187,7 +187,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: windows-unsigned-binaries
-          path: .
+          path: build/Md101_artefacts/Release
 
       - name: Verify Downloaded Windows Binaries
         shell: pwsh
