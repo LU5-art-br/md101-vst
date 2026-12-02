@@ -72,13 +72,24 @@ jobs:
           if ($p2.ExitCode -ne 0) { throw "Uninstall-Md-101.exe exited with code $($p2.ExitCode)" }
 
       - name: Upload Windows Artifacts
+        if: "!startsWith(github.ref, 'refs/tags/v')"
         uses: actions/upload-artifact@v4
         with:
           name: windows-binaries
           path: |
             dist/*.exe
             dist/*.zip
-          retention-days: 7
+          retention-days: 1
+
+      - name: Upload Unsigned Windows Binaries for Signing
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unsigned-binaries
+          path: |
+            build/Md101_artefacts/Release/VST3/Md-101.vst3
+            build/Md101_artefacts/Release/Standalone/Md-101.exe
+          retention-days: 1
 
   build-linux:
     name: Build Linux (VST3, Standalone, .deb & .run Installer)
@@ -159,15 +170,120 @@ jobs:
             dist/*.run
             dist/*.deb
             dist/*.tar.gz
-          retention-days: 7
+          retention-days: 1
+
+  sign-windows:
+    name: Sign & Package Windows Release
+    needs: [build-windows]
+    runs-on: windows-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: signing
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Unsigned Windows Binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-unsigned-binaries
+          path: .
+
+      - name: Verify Downloaded Windows Binaries
+        shell: pwsh
+        run: |
+          $required = @(
+            "build/Md101_artefacts/Release/VST3/Md-101.vst3/Contents/x86_64-win/Md-101.vst3",
+            "build/Md101_artefacts/Release/Standalone/Md-101.exe"
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path $path)) {
+              throw "Required binary missing after artifact download: $path"
+            }
+          }
+
+      - name: Download & Verify Le-Syl21/ssign (v0.1.11)
+        shell: pwsh
+        run: |
+          $ssignZip = "$env:RUNNER_TEMP\ssign-windows-x86_64.zip"
+          $ssignDir = "$env:RUNNER_TEMP\ssign"
+          $expectedSha256 = "3dacba75082d2949bae332f6dfac342843a85838db75deba9721b40b43fe73f0"
+
+          Invoke-WebRequest -Uri "https://github.com/Le-Syl21/ssign/releases/download/v0.1.11/ssign-windows-x86_64.zip" -OutFile $ssignZip -UseBasicParsing
+          $actualSha256 = (Get-FileHash -Path $ssignZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "ssign SHA-256 mismatch! Expected $expectedSha256, got $actualSha256"
+          }
+
+          if (Test-Path $ssignDir) { Remove-Item -Recurse -Force $ssignDir }
+          Expand-Archive -Path $ssignZip -DestinationPath $ssignDir -Force
+          Remove-Item -Force $ssignZip
+          if (-not (Test-Path "$ssignDir\ssign.exe")) {
+            throw "ssign.exe not found in $ssignDir"
+          }
+
+      - name: Build & Sign Windows Installer (.exe) & Portable Package (.zip)
+        shell: powershell
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERTUM_EMAIL) -or [string]::IsNullOrWhiteSpace($env:CERTUM_OTP)) {
+            throw "Missing CERTUM_EMAIL or CERTUM_OTP in the 'signing' GitHub Environment."
+          }
+          .\build_installer_windows.ps1 `
+            -BuildType Release `
+            -Version $env:GITHUB_REF_NAME `
+            -Sign `
+            -SsignPath "$env:RUNNER_TEMP\ssign\ssign.exe"
+
+      - name: Verify Signed Silent Windows Installer, Uninstaller & Signatures
+        shell: pwsh
+        run: |
+          $setupExe = "$PWD/dist/Md-101-$($env:GITHUB_REF_NAME)-Windows-x64-Setup.exe"
+          $testAppDir = "$env:RUNNER_TEMP\md101-signed-app"
+          $testVstDir = "$env:RUNNER_TEMP\md101-signed-vst3"
+
+          $setupSig = Get-AuthenticodeSignature -FilePath $setupExe
+          if ($setupSig.Status -ne 'Valid') { throw "Setup.exe signature invalid: $($setupSig.Status)" }
+
+          $p1 = Start-Process -FilePath $setupExe -ArgumentList @("/S", "/DIR=$testAppDir", "/VST3DIR=$testVstDir") -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "Setup.exe exited with code $($p1.ExitCode)" }
+
+          $installedFiles = @(
+            "$testVstDir\Md-101.vst3\Contents\x86_64-win\Md-101.vst3",
+            "$testAppDir\Md-101.exe",
+            "$testAppDir\Uninstall-Md-101.exe"
+          )
+          foreach ($f in $installedFiles) {
+            if (-not (Test-Path $f)) { throw "Installed file missing: $f" }
+            $sig = Get-AuthenticodeSignature -FilePath $f
+            if ($sig.Status -ne 'Valid') { throw "Installed signature invalid for ${f}: $($sig.Status)" }
+          }
+
+          $p2 = Start-Process -FilePath "$testAppDir\Uninstall-Md-101.exe" -ArgumentList @("/S", "/DIR=$testAppDir", "/VST3DIR=$testVstDir") -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "Uninstall-Md-101.exe exited with code $($p2.ExitCode)" }
+          if (Test-Path "$testVstDir\Md-101.vst3") {
+            throw "VST3 plugin was not removed by Uninstall-Md-101.exe"
+          }
+
+      - name: Upload Signed Windows Installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-binaries
+          path: |
+            dist/*.exe
+            dist/*.zip
+          retention-days: 1
 
   release:
     name: Publish GitHub Release
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux, sign-windows]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
+      actions: write
 
     steps:
       - name: Checkout repository
@@ -208,3 +324,15 @@ jobs:
           generate_release_notes: true
           draft: false
           prerelease: false
+
+      - name: Delete Workflow Artifacts
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          artifact_ids=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq '.artifacts[] | select(.expired == false) | .id')
+          while IFS= read -r artifact_id; do
+            [[ -n "${artifact_id}" ]] || continue
+            echo "Deleting workflow artifact ${artifact_id}..."
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}"
+          done <<< "${artifact_ids}"

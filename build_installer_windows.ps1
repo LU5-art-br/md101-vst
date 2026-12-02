@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Md-101 — Master Windows Installer & Package Builder
     Builds:
@@ -7,12 +7,66 @@
     Developed by LU5 (https://lu5.art.br)
 #>
 param(
-    [string]$BuildType = "Release",
-    [string]$Version   = ""
+    [string]$BuildType    = "Release",
+    [string]$Version      = "",
+    [switch]$Sign,
+    [string]$SsignPath    = "ssign",
+    [string]$TimestampUrl = "http://time.certum.pl/"
 )
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+function Invoke-Ssign {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$Files
+    )
+
+    if ([string]::IsNullOrWhiteSpace($env:CERTUM_EMAIL)) {
+        throw "CERTUM_EMAIL environment variable is required when -Sign is enabled."
+    }
+    if ([string]::IsNullOrWhiteSpace($env:CERTUM_OTP) -and [string]::IsNullOrWhiteSpace($env:CERTUM_TOKEN)) {
+        throw "CERTUM_OTP or CERTUM_TOKEN environment variable is required when -Sign is enabled."
+    }
+
+    Write-Host "==> Signing $($Files.Count) PE binary(ies) via ssign..." -ForegroundColor Cyan
+    & $SsignPath -n "Md-101" -u "https://lu5.art.br" --timestamp-url $TimestampUrl -v @Files
+    if ($LASTEXITCODE -ne 0) {
+        throw "ssign exited with code $LASTEXITCODE"
+    }
+}
+
+function Test-BinarySignature {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath
+    )
+
+    if (-not (Test-Path $FilePath)) {
+        throw "Signed file not found for verification: $FilePath"
+    }
+
+    $sig = Get-AuthenticodeSignature -FilePath $FilePath
+    if ($sig.Status -ne 'Valid') {
+        throw "Authenticode signature invalid for ${FilePath}: Status=$($sig.Status) ($($sig.StatusMessage))"
+    }
+    if ($null -eq $sig.TimeStamperCertificate) {
+        throw "Missing RFC 3161 timestamp certificate on $FilePath"
+    }
+
+    $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending |
+        Select-Object -First 1
+    if ($signtool) {
+        & $signtool.FullName verify /pa /tw /v $FilePath
+        if ($LASTEXITCODE -ne 0) {
+            throw "signtool verify failed for $FilePath with exit code $LASTEXITCODE"
+        }
+    }
+
+    Write-Host "    Verified signature: $FilePath (Signer: $($sig.SignerCertificate.Subject))" -ForegroundColor Green
+}
 
 if (-not $Version) {
     $Version = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v1.1.2" }
@@ -151,6 +205,21 @@ if (Test-Path $docsDir) {
     Copy-Item -Recurse -Force "$docsDir\*" $destDocs
 }
 
+if ($Sign) {
+    $PayloadVstBinary  = Join-Path $PayloadVst "Contents\x86_64-win\Md-101.vst3"
+    $PayloadStandalone = Join-Path $PayloadApp "Md-101.exe"
+    $PayloadUninst     = $UninstOut
+
+    if (-not (Test-Path $PayloadVstBinary)) {
+        throw "VST3 PE binary not found at $PayloadVstBinary"
+    }
+
+    Invoke-Ssign -Files @($PayloadVstBinary, $PayloadStandalone, $PayloadUninst)
+    Test-BinarySignature -FilePath $PayloadVstBinary
+    Test-BinarySignature -FilePath $PayloadStandalone
+    Test-BinarySignature -FilePath $PayloadUninst
+}
+
 # 5. Compress payload.zip
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $PayloadZip = Join-Path $StageDir "payload.zip"
@@ -169,13 +238,20 @@ Write-Host "==> Compiling self-contained Windows Setup Wizard ($SetupExeOut)..."
     $SetupCs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+if ($Sign) {
+    Invoke-Ssign -Files @($SetupExeOut)
+    Test-BinarySignature -FilePath $SetupExeOut
+}
+
 # 7. Also build Portable ZIP Archive with 1-click Install/Uninstall scripts
 $ZipFolderName = "Md-101-$Version-Windows-x64"
 $ZipStageDir   = Join-Path $StageDir $ZipFolderName
 New-Item -ItemType Directory -Path $ZipStageDir -Force | Out-Null
 
-Copy-Item -Recurse -Force $Vst3Bundle (Join-Path $ZipStageDir "Md-101.vst3")
-Copy-Item -Force $StandaloneExe (Join-Path $ZipStageDir "Md-101.exe")
+$ZipVstDir = Join-Path $ZipStageDir "Md-101.vst3"
+New-Item -ItemType Directory -Path $ZipVstDir -Force | Out-Null
+Copy-Item -Recurse -Force "$PayloadVst\*" $ZipVstDir
+Copy-Item -Force (Join-Path $PayloadApp "Md-101.exe") (Join-Path $ZipStageDir "Md-101.exe")
 Copy-Item -Force $IconPath (Join-Path $ZipStageDir "md-101.ico")
 Copy-Item -Force (Join-Path $ProjectRoot "installer\windows\install_windows.ps1") (Join-Path $ZipStageDir "install_windows.ps1")
 Copy-Item -Force (Join-Path $ProjectRoot "installer\windows\uninstall_windows.ps1") (Join-Path $ZipStageDir "uninstall_windows.ps1")
